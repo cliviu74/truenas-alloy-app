@@ -1,0 +1,388 @@
+# =============================================================================
+# Grafana Alloy for TrueNAS SCALE  (Apps > Discover Apps > ⋮ > Install via YAML)
+#
+# GENERATED FILE: edit config.alloy / src/compose.template.yaml, then run
+# ./build.sh.
+# =============================================================================
+
+# ---- SETTINGS: change these before installing (Apps > alloy > Edit later) ---
+x-settings:
+  # Loki push endpoint (full URL, including /loki/api/v1/push)
+  loki_url: &loki_url "http://loki.lan:3100/loki/api/v1/push"
+  # Prometheus remote-write endpoint (full URL, including /api/v1/write).
+  # Prometheus must run with --web.enable-remote-write-receiver.
+  prometheus_url: &prometheus_url "http://prometheus.lan:9090/api/v1/write"
+  # "host" label on all metrics and logs; empty = the TrueNAS hostname
+  hostname: &hostname ""
+  # Alloy image; change the tag to upgrade/downgrade. Releases:
+  # https://github.com/grafana/alloy/releases
+  image: &image "grafana/alloy:v1.22.1"
+# -----------------------------------------------------------------------------
+
+services:
+  alloy:
+    image: *image
+    restart: unless-stopped
+    # root is needed to read /var/log and the Docker socket
+    user: "0:0"
+    # host network: real interface metrics, host's hostname, UI on :12345
+    network_mode: host
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - --disable-reporting
+      - /etc/alloy/config.alloy
+    environment:
+      # Set in x-settings at the top of this file
+      LOKI_URL: *loki_url
+      PROMETHEUS_URL: *prometheus_url
+      TRUENAS_HOSTNAME: *hostname
+    configs:
+      - source: alloy_config
+        target: /etc/alloy/config.alloy
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/root:ro,rslave
+      - /var/log:/host/var/log:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloy_data:/var/lib/alloy/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  alloy_data: {}
+
+configs:
+  alloy_config:
+    content: |
+      // =============================================================================
+      // Grafana Alloy for TrueNAS SCALE
+      //
+      //   Metrics : node/host metrics (CPU, memory, disks, ZFS, network, ...)
+      //             -> Prometheus (remote_write)
+      //   Logs    : syslog, TrueNAS middleware/UI logs, Docker container logs
+      //             -> Loki
+      //
+      // All endpoints come from environment variables set in docker-compose.yaml:
+      //   LOKI_URL, PROMETHEUS_URL, TRUENAS_HOSTNAME (optional, defaults to host name)
+      // =============================================================================
+
+      logging {
+        level  = "info"
+        format = "logfmt"
+      }
+
+      // -----------------------------------------------------------------------------
+      // Outputs
+      // -----------------------------------------------------------------------------
+
+      prometheus.remote_write "default" {
+        endpoint {
+          url = sys.env("PROMETHEUS_URL")
+
+          // Uncomment if your Prometheus / Mimir needs auth.
+          // basic_auth {
+          //   username = sys.env("PROMETHEUS_USERNAME")
+          //   password = sys.env("PROMETHEUS_PASSWORD")
+          // }
+        }
+
+        external_labels = {
+          host = coalesce(sys.env("TRUENAS_HOSTNAME"), constants.hostname),
+        }
+      }
+
+      loki.write "default" {
+        endpoint {
+          url = sys.env("LOKI_URL")
+
+          // Uncomment if your Loki needs auth or multi-tenancy.
+          // basic_auth {
+          //   username = sys.env("LOKI_USERNAME")
+          //   password = sys.env("LOKI_PASSWORD")
+          // }
+          // tenant_id = "truenas"
+        }
+
+        external_labels = {
+          host = coalesce(sys.env("TRUENAS_HOSTNAME"), constants.hostname),
+        }
+      }
+
+      // -----------------------------------------------------------------------------
+      // System metrics (node_exporter equivalent) — reads the host's /proc, /sys, /
+      // -----------------------------------------------------------------------------
+
+      prometheus.exporter.unix "host" {
+        procfs_path    = "/host/proc"
+        sysfs_path     = "/host/sys"
+        rootfs_path    = "/host/root"
+        udev_data_path = "/host/root/run/udev/data"
+
+        // zfs, hwmon, diskstats, filesystem, netdev, ... are on by default.
+        set_collectors = [
+          "cpu", "cpufreq", "diskstats", "edac", "entropy", "filefd", "filesystem",
+          "hwmon", "loadavg", "meminfo", "netclass", "netdev", "netstat", "nvme",
+          "os", "pressure", "stat", "thermal_zone", "time", "uname", "vmstat", "zfs",
+        ]
+
+        filesystem {
+          fs_types_exclude     = "^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|tmpfs)$$"
+          mount_points_exclude = "^/(dev|proc|run|sys|var/lib/docker/.+|mnt/\\.ix-apps/docker/.+)($$|/)"
+        }
+
+        netclass {
+          ignored_devices = "^(veth.*|br-.*|docker.*|lo)$$"
+        }
+
+        netdev {
+          device_exclude = "^(veth.*|lo)$$"
+        }
+      }
+
+      // Labels follow common Alloy / Grafana conventions (node_exporter integration
+      // jobs, Docker service_name, journald level keywords), so the same queries and
+      // dashboards work alongside other Linux and Docker hosts:
+      //   metrics : job="integrations/unix" | "alloy", instance=<host>, host=<host>
+      //   logs    : host, job="varlog" | "docker", level (journald keywords),
+      //             filename + unit (files), service_name + stack + stream (containers)
+
+      // Set "instance" to the configured hostname (same value as the "host" label),
+      // so dashboards that filter on instance (e.g. Node Exporter Full) show it.
+      discovery.relabel "host" {
+        targets = prometheus.exporter.unix.host.targets
+
+        rule {
+          target_label = "instance"
+          replacement  = coalesce(sys.env("TRUENAS_HOSTNAME"), constants.hostname)
+        }
+
+        // The exporter sets its own job label, which would override job_name.
+        rule {
+          target_label = "job"
+          replacement  = "integrations/unix"
+        }
+      }
+
+      prometheus.scrape "host" {
+        targets         = discovery.relabel.host.output
+        job_name        = "integrations/unix"
+        scrape_interval = "30s"
+        forward_to      = [prometheus.remote_write.default.receiver]
+      }
+
+      // Alloy's own metrics (useful to check that the pipeline is healthy).
+      prometheus.exporter.self "alloy" { }
+
+      discovery.relabel "alloy" {
+        targets = prometheus.exporter.self.alloy.targets
+
+        rule {
+          target_label = "instance"
+          replacement  = coalesce(sys.env("TRUENAS_HOSTNAME"), constants.hostname)
+        }
+
+        // The exporter sets its own job label, which would override job_name.
+        rule {
+          target_label = "job"
+          replacement  = "alloy"
+        }
+      }
+
+      prometheus.scrape "alloy" {
+        targets         = discovery.relabel.alloy.output
+        job_name        = "alloy"
+        scrape_interval = "60s"
+        forward_to      = [prometheus.remote_write.default.receiver]
+      }
+
+      // -----------------------------------------------------------------------------
+      // Logs: shared "level from text" step, used by file and container logs.
+      // -----------------------------------------------------------------------------
+
+      loki.process "text_level" {
+        // Take the level from a level marker near the start of the line:
+        // level=error, "level":"error", [Error], (WARNING) (middlewared),
+        // " WRN " (zerolog), "\tSEVERE\t" (Java), [ERROR].
+        // The leftmost match wins, so a word later in the message rarely matters.
+        stage.regex {
+          expression = `(?i)(?:level"?[=:]\s*"?|\[\s*|\(|\s)(?P<raw_level>trace|debug|dbg|info|inf|notice|warn(?:ing)?|wrn|err(?:or)?|severe|crit(?:ical)?|fatal|ftl|panic)\b`
+        }
+
+        // Normalize to the journald priority keywords, so every source agrees and
+        // level is always lower case: emerg alert crit err warning notice info debug.
+        stage.template {
+          source   = "level"
+          template = `{{ $$l := default "info" .raw_level | ToLower }}{{ if or (hasPrefix "err" $$l) (eq $$l "severe") }}err{{ else if or (hasPrefix "warn" $$l) (eq $$l "wrn") }}warning{{ else if or (hasPrefix "crit" $$l) (eq $$l "fatal") (eq $$l "ftl") (eq $$l "panic") }}crit{{ else if or (eq $$l "trace") (eq $$l "dbg") }}debug{{ else if eq $$l "inf" }}info{{ else }}{{ $$l }}{{ end }}`
+        }
+
+        stage.labels {
+          values = { level = "" }
+        }
+
+        forward_to = [loki.write.default.receiver]
+      }
+
+      // -----------------------------------------------------------------------------
+      // Logs: files in /var/log (TrueNAS SCALE writes syslog via syslog-ng, plus the
+      // middleware / UI / apps logs). All get job="varlog"; filename tells them apart.
+      // -----------------------------------------------------------------------------
+
+      local.file_match "varlog" {
+        path_targets = [
+          // syslog-ng output (the journal's content)
+          {"__path__" = "/host/var/log/syslog",             "job" = "varlog"},
+          {"__path__" = "/host/var/log/auth.log",           "job" = "varlog"},
+          {"__path__" = "/host/var/log/kern.log",           "job" = "varlog"},
+          // middlewared is the backend of the TrueNAS web UI and API
+          {"__path__" = "/host/var/log/middlewared.log",    "job" = "varlog"},
+          {"__path__" = "/host/var/log/app_lifecycle.log",  "job" = "varlog"},
+          {"__path__" = "/host/var/log/app_migrations.log", "job" = "varlog"},
+          {"__path__" = "/host/var/log/zettarepl.log",      "job" = "varlog"},
+          {"__path__" = "/host/var/log/failover.log",       "job" = "varlog"},
+          // nginx serves the web UI
+          {"__path__" = "/host/var/log/nginx/access.log",   "job" = "varlog"},
+          {"__path__" = "/host/var/log/nginx/error.log",    "job" = "varlog"},
+        ]
+      }
+
+      loki.source.file "varlog" {
+        targets       = local.file_match.varlog.targets
+        tail_from_end = true // don't backfill old history on first start
+        forward_to    = [loki.relabel.varlog.receiver]
+      }
+
+      // Report the path as seen on the host: /host/var/log/x -> /var/log/x.
+      loki.relabel "varlog" {
+        rule {
+          source_labels = ["filename"]
+          regex         = "/host(/.*)"
+          target_label  = "filename"
+        }
+
+        forward_to = [loki.process.file_logs.receiver]
+      }
+
+      loki.process "file_logs" {
+        stage.drop {
+          expression          = ".*Connection closed by authenticating user root"
+          drop_counter_reason = "noisy"
+        }
+
+        // syslog-ng lines: "Dec 12 10:00:00 truenas smbd[1234]: message" -> unit="smbd"
+        // (the syslog identifier: what a systemd-journal pipeline would label as
+        // unit for programs without a systemd unit).
+        stage.match {
+          selector = `{filename=~"/var/log/(syslog|auth\\.log|kern\\.log)"}`
+
+          stage.regex {
+            expression = `^\w{3}\s+\d+\s+[\d:]+\s+\S+\s+(?P<unit>[^:\[\s]+)`
+          }
+
+          stage.labels {
+            values = { unit = "" }
+          }
+        }
+
+        // Middleware entries can span several lines (tracebacks). A new entry
+        // starts with "[YYYY/MM/DD HH:MM:SS]", e.g.
+        // "[2026/12/12 10:00:00] (WARNING) plugin.method():123 - message".
+        stage.match {
+          selector = `{filename=~"/var/log/(middlewared|app_lifecycle|app_migrations|zettarepl|failover)\\.log"}`
+
+          stage.multiline {
+            firstline     = `^\[\d{4}/\d{2}/\d{2} \d{2}:\d{2}:\d{2}`
+            max_wait_time = "3s"
+            max_lines     = 500
+          }
+        }
+
+        forward_to = [loki.process.text_level.receiver]
+      }
+
+      // -----------------------------------------------------------------------------
+      // Logs: Docker containers (all TrueNAS apps)
+      // -----------------------------------------------------------------------------
+
+      discovery.docker "containers" {
+        host             = "unix:///var/run/docker.sock"
+        refresh_interval = "15s"
+      }
+
+      discovery.relabel "containers" {
+        targets = []
+
+        // Default: the container name without the leading "/".
+        rule {
+          source_labels = ["__meta_docker_container_name"]
+          regex         = "/(.*)"
+          target_label  = "service_name"
+        }
+
+        // Compose containers: the compose service name.
+        rule {
+          source_labels = ["__meta_docker_container_label_com_docker_compose_service"]
+          regex         = "(.+)"
+          target_label  = "service_name"
+        }
+
+        // Compose project, so whole apps can be queried: {stack="jellyfin"}.
+        // TrueNAS apps are compose projects named "ix-<app name>"; drop the prefix.
+        rule {
+          source_labels = ["__meta_docker_container_label_com_docker_compose_project"]
+          regex         = "(?:ix-)?(.+)"
+          target_label  = "stack"
+        }
+
+        // stdout or stderr. Kept as a label but not used as the level: many apps
+        // write everything to stderr.
+        rule {
+          source_labels = ["__meta_docker_container_log_stream"]
+          target_label  = "stream"
+        }
+      }
+
+      loki.source.docker "containers" {
+        host             = "unix:///var/run/docker.sock"
+        targets          = discovery.docker.containers.targets
+        labels           = { platform = "docker", job = "docker" }
+        relabel_rules    = discovery.relabel.containers.rules
+        refresh_interval = "15s"
+        forward_to       = [loki.process.docker_logs.receiver]
+      }
+
+      loki.process "docker_logs" {
+        // Strip ANSI colour codes. They break searching and level detection.
+        stage.decolorize {}
+
+        // Join stack traces and multi-line JSON into one entry.
+        // Jenkins: entries start with a timestamp; continuation lines don't.
+        stage.match {
+          selector = `{service_name=~".*jenkins.*"}`
+
+          stage.multiline {
+            firstline     = `^\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}`
+            max_wait_time = "3s"
+            max_lines     = 500
+          }
+        }
+
+        // Sonarr / Radarr / Prowlarr (Servarr): entries start with "[Info]",
+        // "[Warn]", "[v3...]"; exception frames and JSON bodies are indented.
+        stage.match {
+          selector = `{service_name=~".*(sonarr|radarr|prowlarr|lidarr|readarr).*"}`
+
+          stage.multiline {
+            firstline     = `^\[`
+            max_wait_time = "3s"
+            max_lines     = 500
+          }
+        }
+
+        forward_to = [loki.process.text_level.receiver]
+      }

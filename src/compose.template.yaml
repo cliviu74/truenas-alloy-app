@@ -1,0 +1,63 @@
+# =============================================================================
+# Grafana Alloy for TrueNAS SCALE  (Apps > Discover Apps > ⋮ > Install via YAML)
+#
+# GENERATED FILE: edit config.alloy / src/compose.template.yaml, then run
+# ./build.sh.
+# =============================================================================
+
+# ---- SETTINGS: change these before installing (Apps > alloy > Edit later) ---
+x-settings:
+  # Loki push endpoint (full URL, including /loki/api/v1/push)
+  loki_url: &loki_url "http://loki.lan:3100/loki/api/v1/push"
+  # Prometheus remote-write endpoint (full URL, including /api/v1/write).
+  # Prometheus must run with --web.enable-remote-write-receiver.
+  prometheus_url: &prometheus_url "http://prometheus.lan:9090/api/v1/write"
+  # "host" label on all metrics and logs; empty = the TrueNAS hostname
+  hostname: &hostname ""
+  # Alloy image; change the tag to upgrade/downgrade. Releases:
+  # https://github.com/grafana/alloy/releases
+  image: &image "grafana/alloy:v1.22.1"
+# -----------------------------------------------------------------------------
+
+services:
+  alloy:
+    image: *image
+    restart: unless-stopped
+    # root is needed to read /var/log and the Docker socket
+    user: "0:0"
+    # host network: real interface metrics, host's hostname, UI on :12345
+    network_mode: host
+    command:
+      - run
+      - --server.http.listen-addr=0.0.0.0:12345
+      - --storage.path=/var/lib/alloy/data
+      - --disable-reporting
+      - /etc/alloy/config.alloy
+    environment:
+      # Set in x-settings at the top of this file
+      LOKI_URL: *loki_url
+      PROMETHEUS_URL: *prometheus_url
+      TRUENAS_HOSTNAME: *hostname
+    configs:
+      - source: alloy_config
+        target: /etc/alloy/config.alloy
+    volumes:
+      - /proc:/host/proc:ro
+      - /sys:/host/sys:ro
+      - /:/host/root:ro,rslave
+      - /var/log:/host/var/log:ro
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - alloy_data:/var/lib/alloy/data
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  alloy_data: {}
+
+configs:
+  alloy_config:
+    content: |
+__CONFIG__

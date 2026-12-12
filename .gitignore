@@ -1,0 +1,5 @@
+# Local, non-public Alloy configs (real endpoints / hostnames)
+*.local.alloy
+*.alloy-docker
+config.*.alloy
+.env
